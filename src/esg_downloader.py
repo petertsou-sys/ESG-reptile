@@ -61,9 +61,8 @@ class EsgDownloader:
 
     @staticmethod
     def get_save_path(stock_id: str, year: int, lang: str = "tw") -> str:
-        """回傳儲存路徑，並確保目錄存在"""
+        """回傳儲存路徑（由下載函式建立資料夾）"""
         directory = os.path.join(config.PDF_DIR, str(stock_id), str(year))
-        os.makedirs(directory, exist_ok=True)
         return os.path.join(directory, f"esg_{lang}.pdf")
 
     @staticmethod
@@ -106,6 +105,8 @@ class EsgDownloader:
                 ctype = r.headers.get('Content-Type', '')
                 if 'text/html' in ctype.lower():
                     return "HTML"
+                # 建立資料夾
+                os.makedirs(os.path.dirname(save_path), exist_ok=True)
                 with open(save_path, 'wb') as f:
                     for chunk in r.iter_content(chunk_size=65536):
                         f.write(chunk)

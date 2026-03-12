@@ -19,6 +19,10 @@ PROCESSED_DIR = os.path.join(DATA_DIR, "processed")  # CSV / SQLite
 os.makedirs(PDF_DIR, exist_ok=True)
 os.makedirs(PROCESSED_DIR, exist_ok=True)
 
+# 日誌資料夾 (預設放在專案目錄下的 logs)
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+os.makedirs(LOG_DIR, exist_ok=True)
+
 # SQLite 進度追蹤資料庫
 DB_PATH = os.path.join(PROCESSED_DIR, "esg_progress.sqlite")
 
@@ -29,7 +33,7 @@ STOCK_LIST_CSV = os.path.join(PROCESSED_DIR, "taiwan_stock_list.csv")
 CURRENT_YEAR = datetime.datetime.now().year
 
 # ESG Gen Plus 平台最早收錄年份（2016年以前資料不完整）
-ESG_START_YEAR = 2016
+ESG_START_YEAR = 2020
 
 # ── 抓取設定 ──────────────────────────────────────────────
 RETRY_COUNT = 5

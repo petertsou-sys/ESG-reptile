@@ -68,13 +68,13 @@ class ProgressTracker:
         self.close()
 
     def is_done(self, stock_id: str, year: int, report_type: str) -> bool:
-        """已完成（DONE 或 PARTIAL）者不需重爬"""
+        """已完成（DONE、PARTIAL 或 SKIPPED）者不需重爬"""
         row = self._conn.execute(
             "SELECT status FROM progress "
             "WHERE stock_id=? AND year=? AND report_type=?",
             (stock_id, year, report_type)
         ).fetchone()
-        return row is not None and row[0] in ('done', 'partial')
+        return row is not None and row[0] in ('done', 'partial', 'skipped')
 
     def is_recorded(self, stock_id: str, year: int, report_type: str) -> bool:
         """是否有任何紀錄（不管成功失敗）"""

@@ -1,0 +1,31 @@
+# Logs
+logs/
+*.log
+
+# Virtual Environments
+venv/
+.env
+.venv/
+env/
+
+# Python Cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# IDE & Editor
+.vscode/
+.idea/
+.pyre_configuration
+
+# OS Generated
+.DS_Store
+Thumbs.db
+
+# Project Data (if any is accidentally placed here)
+data/
+downloads/
+processed/
+*.sqlite
+*.csv
