@@ -31,6 +31,7 @@ import logging
 from typing import Optional
 import pandas as pd  # type: ignore
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
 
 from src.stock_list import StockListFetcher  # type: ignore
 from src.esg_downloader import EsgDownloader  # type: ignore
@@ -53,7 +54,7 @@ REPORT_TYPE = 'esg_pdf'
 
 def download_company(stock_id: str, start_year: int, end_year: int,
                      market_type: str, tracker: ProgressTracker,
-                     retry_failed: bool = False) -> int:
+                     executor: ThreadPoolExecutor, retry_failed: bool = False) -> int:
     """下載單一公司歷年 ESG 報告，回傳實際送出要求或下載檔案的計數（用於防封鎖延遲）"""
     years = list(range(start_year, end_year + 1))
     total = len(years)
@@ -73,14 +74,9 @@ def download_company(stock_id: str, start_year: int, end_year: int,
         if not retry_failed and tracker.is_done(stock_id, year, REPORT_TYPE):
             continue
 
-        result = EsgDownloader.download(stock_id, year, market_type)
-        status = result['status']
-        tw_p = result['tw_path']
-        en_p = result['en_path']
+        status = EsgDownloader.process_and_enqueue(stock_id, year, market_type, executor, tracker)
 
-        tracker.mark(stock_id, year, REPORT_TYPE, status, tw_p, en_p)
-
-        if status in ('done', 'partial', 'failed'):
+        if status in ('queued', 'done', 'failed'):
             executed_actions = executed_actions + 1  # type: ignore
         elif status == 'skipped':
             # 即使查無資料，也加一小段等待，避免短時間大量擊擊 API
@@ -93,7 +89,7 @@ def download_company(stock_id: str, start_year: int, end_year: int,
 # ── 批量下載所有公司 ──────────────────────────────────────────────
 
 def run_all(stock_df: pd.DataFrame, end_year: int,
-            tracker: ProgressTracker, retry_failed: bool,
+            tracker: ProgressTracker, executor: ThreadPoolExecutor, retry_failed: bool,
             limit: Optional[int] = None, node_file: Optional[str] = None):
     """批量下載股票清單中所有公司的 ESG 報告 PDF"""
 
@@ -126,7 +122,7 @@ def run_all(stock_df: pd.DataFrame, end_year: int,
 
         action_count = download_company(
             stock_id, start_year, end_year,
-            market_type, tracker, retry_failed
+            market_type, tracker, executor, retry_failed
         )
 
         if action_count > 0 and idx < total:
@@ -142,7 +138,7 @@ def run_all(stock_df: pd.DataFrame, end_year: int,
 
 # ── 重試失敗項目 ──────────────────────────────────────────────────
 
-def run_retry_failed(tracker: ProgressTracker, stock_df: Optional[pd.DataFrame]):
+def run_retry_failed(tracker: ProgressTracker, executor: ThreadPoolExecutor, stock_df: Optional[pd.DataFrame]):
     """重試所有標記為 FAILED 的項目"""
     failed_list = tracker.get_failed()
     if not failed_list:
@@ -163,8 +159,7 @@ def run_retry_failed(tracker: ProgressTracker, stock_df: Optional[pd.DataFrame])
         delay = random.uniform(config.INTER_COMPANY_MIN_DELAY, config.INTER_COMPANY_MAX_DELAY)
         time.sleep(delay)
         
-        result = EsgDownloader.download(stock_id, year, market_type)
-        tracker.mark(stock_id, year, report_type, result['status'], result['tw_path'], result['en_path'])
+        EsgDownloader.process_and_enqueue(stock_id, year, market_type, executor, tracker)
 
     tracker.print_summary()
 
@@ -215,57 +210,59 @@ def main():
     os.makedirs(config.PROCESSED_DIR, exist_ok=True)
 
     with ProgressTracker(db_path=config.DB_PATH) as tracker:
+        with ThreadPoolExecutor(max_workers=config.DOWNLOAD_WORKERS) as executor:
 
-        if args.fetch_list:
-            logger.info("開始抓取全台股票清單...")
-            StockListFetcher.fetch_all_stocks()
+            if args.fetch_list:
+                logger.info("開始抓取全台股票清單...")
+                StockListFetcher.fetch_all_stocks()
 
-        stock_df = None
-        if args.retry_failed or args.all or args.stock:
-            stock_df = StockListFetcher.load_stock_list()
+            stock_df = None
+            if args.retry_failed or args.all or args.stock:
+                stock_df = StockListFetcher.load_stock_list()
 
-        if args.retry_failed:
-            run_retry_failed(tracker, stock_df)
-            return
-
-        if args.stock:
-            start_year  = args.start_year
-            market_type = '上市'
-            if stock_df is not None:
-                row = stock_df[stock_df['stock_id'] == args.stock]
-                if not row.empty:
-                    if 'market_type' in row.columns:
-                        market_type = str(row.iloc[0]['market_type'])
-                else:
-                    logger.warning(f"清單中找不到 {args.stock}，使用預設值。")
-
-            download_company(
-                args.stock, start_year, args.end_year,
-                market_type, tracker, retry_failed=args.retry_failed
-            )
-            tracker.print_summary()
-            return
-
-        if args.all:
-            if stock_df is None or stock_df.empty:
-                logger.error("無法載入股票清單，請先執行 --fetch-list。")
+            if args.retry_failed:
+                run_retry_failed(tracker, executor, stock_df)
                 return
 
-            node_file = None
-            if args.node is not None:
-                node_file = os.path.join(config.PROCESSED_DIR, f"node_{args.node}.txt")
+            if args.stock:
+                start_year  = args.start_year
+                market_type = '上市'
+                if stock_df is not None:
+                    row = stock_df[stock_df['stock_id'] == args.stock]
+                    if not row.empty:
+                        if 'market_type' in row.columns:
+                            market_type = str(row.iloc[0]['market_type'])
+                    else:
+                        logger.warning(f"清單中找不到 {args.stock}，使用預設值。")
 
-            run_all(
-                stock_df     = stock_df,
-                end_year     = args.end_year,
-                tracker      = tracker,
-                retry_failed = args.retry_failed,
-                limit        = args.limit,
-                node_file    = node_file,
-            )
-            return
+                download_company(
+                    args.stock, start_year, args.end_year,
+                    market_type, tracker, executor, retry_failed=args.retry_failed
+                )
+                tracker.print_summary()
+                return
 
-        parser.print_help()
+            if args.all:
+                if stock_df is None or stock_df.empty:
+                    logger.error("無法載入股票清單，請先執行 --fetch-list。")
+                    return
+
+                node_file = None
+                if args.node is not None:
+                    node_file = os.path.join(config.PROCESSED_DIR, f"node_{args.node}.txt")
+
+                run_all(
+                    stock_df     = stock_df,
+                    end_year     = args.end_year,
+                    tracker      = tracker,
+                    executor     = executor,
+                    retry_failed = args.retry_failed,
+                    limit        = args.limit,
+                    node_file    = node_file,
+                )
+                return
+
+            parser.print_help()
 
 
 if __name__ == "__main__":

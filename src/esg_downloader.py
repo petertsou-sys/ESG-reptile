@@ -243,23 +243,14 @@ class EsgDownloader:
         return False
 
     # ── 公開主介面 ────────────────────────────────────────────────
-
+    
     @classmethod
-    def download(cls, stock_id: str, year: int,
-                 market_type: str = '上市') -> dict:
+    def process_and_enqueue(cls, stock_id: str, year: int, market_type: str, executor, tracker) -> str:
         """
-        下載指定公司、年度的 ESG 報告書（中文版 + 英文版）。
-
-        回傳 dict：
-          {
-            'status':  'done' | 'partial' | 'skipped' | 'failed',
-            'tw_path': str | None,
-            'en_path': str | None,
-          }
+        回傳 'queued', 'done', 'skipped', 'failed'
         """
         logger.info(f"  [{stock_id}] {year} 年 ESG 報告查詢中...")
 
-        # ── 實體檔案優先判斷 ──────────────────────────────────────
         tw_path = cls.get_save_path(stock_id, year, 'tw')
         en_path = cls.get_save_path(stock_id, year, 'en')
         tw_exists = cls.is_valid_file(tw_path)
@@ -267,71 +258,77 @@ class EsgDownloader:
 
         if tw_exists and en_exists:
             logger.debug(f"  [{stock_id}] {year} 中英文版均已存在，跳過")
-            return {'status': 'done', 'tw_path': tw_path, 'en_path': en_path}
+            tracker.mark(stock_id, year, 'esg_pdf', 'done', tw_path, en_path)
+            return 'done'
 
-        # ── 查詢 API ──────────────────────────────────────────────
         meta = cls.query_report(stock_id, year, market_type)
-
         if meta is None:
-            # 查無資料
-            return {'status': 'skipped', 'tw_path': None, 'en_path': None}
+            tracker.mark(stock_id, year, 'esg_pdf', 'skipped', None, None)
+            return 'skipped'
 
         if isinstance(meta, bool):
-            # API 失敗
-            return {'status': 'failed', 'tw_path': None, 'en_path': None}
+            tracker.mark(stock_id, year, 'esg_pdf', 'failed', None, None)
+            return 'failed'
 
         tw_uuid     = meta.get('twFirstReportDownloadId', '')
         tw_fallback = meta.get('twDocLink', '')
         en_uuid     = meta.get('enFirstReportDownloadId', '')
         en_fallback = meta.get('enDocLink', '')
 
-        # ── 下載中文版 ────────────────────────────────────────────
+        # 若 API 有資料，但全無有效連結
+        if not tw_uuid and not en_uuid and not tw_fallback and not en_fallback:
+            tracker.mark(stock_id, year, 'esg_pdf', 'skipped', None, None)
+            return 'skipped'
+
+        logger.info(f"  [{stock_id}] {year} 已加入背景下載佇列...")
+        executor.submit(
+            cls._do_download_and_mark, 
+            tracker, stock_id, year, 
+            tw_uuid, tw_fallback, 
+            en_uuid, en_fallback, 
+            tw_path, en_path
+        )
+        return 'queued'
+
+    @classmethod
+    def _do_download_and_mark(cls, tracker, stock_id, year, tw_uuid, tw_fallback, en_uuid, en_fallback, tw_path, en_path):
+        tw_exists = cls.is_valid_file(tw_path)
         if not tw_exists:
             if tw_uuid and tw_uuid != _EMPTY_UUID:
-                logger.info(f"  [{stock_id}] {year} 下載中文版...")
+                logger.info(f"  [{stock_id}] {year} [背景] 下載中文版...")
                 tw_ok = cls._download_by_uuid(tw_uuid, tw_path, tw_fallback)
             elif tw_fallback and tw_fallback.strip():
-                logger.info(f"  [{stock_id}] {year} 中文版使用備援官網連結...")
+                logger.info(f"  [{stock_id}] {year} [背景] 中文版使用備援...")
                 tw_ok = cls._download_by_uuid('', tw_path, tw_fallback)
             else:
-                logger.debug(f"  [{stock_id}] {year} 無中文版")
                 tw_ok = False
-                tw_path = None
         else:
             tw_ok = True
 
-        # ESG 報告中英文頁面間隔，避免短時間大量請求同一伺服器
-        if not en_exists:
-            time.sleep(random.uniform(config.INTRA_COMPANY_MIN_DELAY,
-                                      config.INTRA_COMPANY_MAX_DELAY))
-
-        # ── 下載英文版 ────────────────────────────────────────────
+        en_exists = cls.is_valid_file(en_path)
+        # 延遲
+        if not en_exists and not tw_exists: # only delay if we actually downloaded TW just now
+            time.sleep(random.uniform(config.INTRA_COMPANY_MIN_DELAY, config.INTRA_COMPANY_MAX_DELAY))
+            
         if not en_exists:
             if en_uuid and en_uuid != _EMPTY_UUID:
-                logger.info(f"  [{stock_id}] {year} 下載英文版...")
+                logger.info(f"  [{stock_id}] {year} [背景] 下載英文版...")
                 en_ok = cls._download_by_uuid(en_uuid, en_path, en_fallback)
             elif en_fallback and en_fallback.strip():
-                logger.info(f"  [{stock_id}] {year} 英文版使用備援官網連結...")
+                logger.info(f"  [{stock_id}] {year} [背景] 英文版使用備援...")
                 en_ok = cls._download_by_uuid('', en_path, en_fallback)
             else:
-                logger.debug(f"  [{stock_id}] {year} 無英文版")
                 en_ok = False
-                en_path = None
         else:
             en_ok = True
 
-        # ── 評估整體狀態 ──────────────────────────────────────────
         if tw_ok and en_ok:
             status = 'done'
         elif tw_ok or en_ok:
-            status = 'partial'   # 只有一個版本成功
-        elif not tw_uuid and not en_uuid and not tw_fallback and not en_fallback:
-            status = 'skipped'   # API 有回傳但沒有任何下載 UUID
+            status = 'partial'
         else:
             status = 'failed'
 
-        return {
-            'status':  status,
-            'tw_path': tw_path if tw_ok else None,
-            'en_path': en_path if en_ok else None,
-        }
+        tracker.mark(stock_id, year, 'esg_pdf', status, tw_path if tw_ok else None, en_path if en_ok else None)
+        logger.info(f"  [{stock_id}] {year} [背景] 處理結束，狀態：{status}")
+
